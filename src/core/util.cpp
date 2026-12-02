@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 #include "core/ggml_tensor_utils.h"
+#include "core/option_types.h"
 #include "runtime/preprocessing.hpp"
 
 #if defined(__APPLE__) && defined(__MACH__)
@@ -591,14 +592,17 @@ static void print_progress_line(int step, int steps, const std::string& speed_te
     fflush(stdout);  // for linux
 }
 
-static int show_eta      = -1;  // -1 - estimate duration, 0 - hide, 1 - show
-static float passed_time = 0.f;
-
 void pretty_progress(int step, int steps, float time) {
     if (sd_progress_cb) {
         sd_progress_cb(step, steps, time, sd_progress_cb_data);
         return;
     }
+    pretty_console_progress(step, steps, time);
+}
+
+void pretty_console_progress(int step, int steps, float time) {
+    static thread_local int show_eta      = -1;  // -1 - estimate duration, 0 - hide, 1 - show
+    static thread_local float passed_time = 0.f;
     if (step == 0) {
         show_eta    = -1;  // reinitialize for batch generations
         passed_time = 0.f;
@@ -623,8 +627,37 @@ void pretty_progress(int step, int steps, float time) {
     print_progress_line(step, steps, sd_format("%.2f%s", speed, unit), '=', true, remainder_text);
 }
 
+static thread_local void (*byte_progress_callback)(int, int, void*) = nullptr;
+static thread_local void* byte_progress_data                        = nullptr;
+static thread_local bool byte_progress_console                      = false;
+
+sd::ByteProgressConsoleScope::ByteProgressConsoleScope(bool enabled)
+    : previous_(byte_progress_console) {
+    byte_progress_console = enabled;
+}
+
+sd::ByteProgressConsoleScope::~ByteProgressConsoleScope() {
+    byte_progress_console = previous_;
+}
+
+sd::ByteProgressScope::ByteProgressScope(Callback callback, void* data)
+    : previous_callback_(byte_progress_callback), previous_data_(byte_progress_data) {
+    byte_progress_callback = callback;
+    byte_progress_data     = data;
+}
+
+sd::ByteProgressScope::~ByteProgressScope() {
+    byte_progress_callback = previous_callback_;
+    byte_progress_data     = previous_data_;
+}
+
 void pretty_bytes_progress(int step, int steps, uint64_t bytes_processed, float elapsed_seconds) {
-    if (sd_progress_cb) {
+    if (byte_progress_callback) {
+        byte_progress_callback(step, steps, byte_progress_data);
+        if (!byte_progress_console)
+            return;
+    }
+    if (!byte_progress_console && sd_progress_cb) {
         float time = elapsed_seconds / (step + 1e-6f);
         sd_progress_cb(step, steps, time, sd_progress_cb_data);
         return;
@@ -721,7 +754,7 @@ void sd_set_progress_callback(sd_progress_cb_t cb, void* data) {
     sd_progress_cb      = cb;
     sd_progress_cb_data = data;
 }
-void sd_set_preview_callback(sd_preview_cb_t cb, preview_t mode, int interval, bool denoised, bool noisy, void* data) {
+void sd_set_preview_callback_impl(sd_preview_cb_t cb, preview_t mode, int interval, bool denoised, bool noisy, void* data) {
     sd_preview_info     = {};
     sd_preview_cb       = cb;
     sd_preview_cb_data  = data;
@@ -782,7 +815,7 @@ void* sd_get_progress_callback_data() {
     return sd_progress_cb_data;
 }
 
-sd_image_t tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) {
+sd::Image tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) {
     const auto& shape = tensor.shape();
     GGML_ASSERT(shape.size() == 4 || shape.size() == 5);
     int width     = static_cast<int>(shape[0]);
@@ -799,7 +832,7 @@ sd_image_t tensor_to_sd_image(const sd::Tensor<float>& tensor, int frame_index) 
     };
 }
 
-sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
+sd::Tensor<float> sd_image_to_tensor(sd::Image image,
                                      int target_width,
                                      int target_height,
                                      bool scale) {
@@ -807,13 +840,11 @@ sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
                                                  static_cast<int64_t>(image.height),
                                                  static_cast<int64_t>(image.channel),
                                                  1});
-    for (uint32_t iw = 0; iw < image.width; ++iw) {
-        for (uint32_t ih = 0; ih < image.height; ++ih) {
-            for (uint32_t ic = 0; ic < image.channel; ++ic) {
-                tensor.index(iw, ih, ic, 0) = sd_image_get_f32(image, iw, ih, ic, scale);
-            }
-        }
-    }
+    const int64_t pixels     = int64_t(image.width) * image.height;
+    sd::tensor_for_each(tensor.numel(), [&](int64_t i) {
+        float value      = image.data[(i % pixels) * image.channel + i / pixels];
+        tensor.data()[i] = scale ? value / 255.f : value;
+    });
     if (target_width >= 0 && target_height >= 0 &&
         (tensor.shape()[0] != target_width || tensor.shape()[1] != target_height)) {
         tensor = sd::ops::interpolate(tensor,
@@ -823,6 +854,47 @@ sd::Tensor<float> sd_image_to_tensor(sd_image_t image,
                                        tensor.shape()[3]});
     }
     return tensor;
+}
+
+bool sd::preprocess_canny(sd::Image img, float high_threshold, float low_threshold, float weak, float strong, bool inverse) {
+    float kX[9] = {
+        -1, 0, 1,
+        -2, 0, 2,
+        -1, 0, 1};
+
+    float kY[9] = {
+        1, 2, 1,
+        0, 0, 0,
+        -1, -2, -1};
+
+    sd::Tensor<float> gkernel = gaussian_kernel_tensor(5);
+    sd::Tensor<float> sf_kx({3, 3, 1, 1}, std::vector<float>(kX, kX + 9));
+    sd::Tensor<float> sf_ky({3, 3, 1, 1}, std::vector<float>(kY, kY + 9));
+
+    sd::Tensor<float> image      = sd_image_to_preprocessing_tensor(img);
+    sd::Tensor<float> image_gray = grayscale_tensor(image);
+    image_gray                   = convolve_tensor(image_gray, gkernel, 2);
+    sd::Tensor<float> iX         = convolve_tensor(image_gray, sf_kx, 1);
+    sd::Tensor<float> iY         = convolve_tensor(image_gray, sf_ky, 1);
+    sd::Tensor<float> G          = tensor_hypot(iX, iY);
+    normalize_tensor(&G);
+    sd::Tensor<float> theta = tensor_arctan2(iX, iY);
+    image_gray              = non_max_supression(G, theta);
+    threshold_hystersis(&image_gray, high_threshold, low_threshold, weak, strong);
+
+    const uint32_t color_channels = img.channel == 2 || img.channel == 4 ? img.channel - 1 : img.channel;
+    for (uint32_t iy = 0; iy < img.height; ++iy) {
+        for (uint32_t ix = 0; ix < img.width; ++ix) {
+            float gray = preprocessing_get_4d(image_gray, ix, iy, 0, 0);
+            gray       = inverse ? 1.0f - gray : gray;
+            for (uint32_t c = 0; c < color_channels; ++c) {
+                preprocessing_set_4d(image, gray, ix, iy, c, 0);
+            }
+        }
+    }
+
+    preprocessing_tensor_to_sd_image(image, img.data);
+    return true;
 }
 
 // Constants for means and std

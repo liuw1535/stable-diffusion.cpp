@@ -35,10 +35,12 @@ namespace sd_i8_gated {
         }
     };
 
-    template <int M, int N, int WM>
+    template <int M, int N, int WM, int Stages = 4, int Band = 1>
     struct TileConfig {
-        using Tile = cutlass::gemm::GemmShape<M, N, 64>;
-        using Warp = cutlass::gemm::GemmShape<WM, 64, 64>;
+        using Tile                   = cutlass::gemm::GemmShape<M, N, 64>;
+        using Warp                   = cutlass::gemm::GemmShape<WM, 64, 64>;
+        static constexpr int kStages = Stages;
+        static constexpr int kBand   = Band;
     };
 
     enum Tile {
@@ -100,7 +102,7 @@ namespace sd_i8_gated {
     struct KernelTypes {
         using Tile         = typename Config::Tile;
         using Warp         = typename Config::Warp;
-        using Swizzle      = std::conditional_t<stream_k, BandedStreamK, cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>>;
+        using Swizzle      = std::conditional_t<stream_k, BandedStreamK, cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<Config::kBand>>;
         using Map          = cutlass::epilogue::threadblock::OutputTileThreadLayout<Tile, Warp, float, 4, 1>;
         using Col          = cutlass::epilogue::threadblock::VisitorColBroadcast<Map, float, cute::Stride<cute::_1, cute::_0, int>>;
         using Row          = cutlass::epilogue::threadblock::VisitorRowBroadcast<Map, float, cute::Stride<cute::_0, cute::_1, int>>;
@@ -110,9 +112,10 @@ namespace sd_i8_gated {
         using Residual     = cutlass::epilogue::threadblock::VisitorAuxLoad<Map, float, cute::Stride<int64_t, cute::_1, int64_t>>;
         using GateMul      = cutlass::epilogue::threadblock::VisitorCompute<MulRound, float, float, cutlass::FloatRoundStyle::round_to_nearest>;
         using Add          = cutlass::epilogue::threadblock::VisitorCompute<AddRound, float, float, cutlass::FloatRoundStyle::round_to_nearest>;
+        using WithBias     = cutlass::epilogue::threadblock::Sm80EVT<Add, ScaleW, Row>;
         using Scalar       = cutlass::epilogue::threadblock::VisitorScalarBroadcast<float>;
-        using ScaleOut     = cutlass::epilogue::threadblock::Sm80EVT<GateMul, ScaleW, Scalar>;
-        using Scaled       = std::conditional_t<scaled, ScaleOut, ScaleW>;
+        using ScaleOut     = cutlass::epilogue::threadblock::Sm80EVT<GateMul, WithBias, Scalar>;
+        using Scaled       = std::conditional_t<scaled, ScaleOut, WithBias>;
         using Gated        = cutlass::epilogue::threadblock::Sm80EVT<GateMul, Scaled, Row>;
         using WithResidual = cutlass::epilogue::threadblock::Sm80EVT<Add, Gated, Residual>;
         using Output       = WithResidual;
@@ -139,7 +142,7 @@ namespace sd_i8_gated {
             cutlass::gemm::GemmShape<16, 8, 32>,
             Epilogue,
             Swizzle,
-            4,
+            Config::kStages,
             cutlass::arch::OpMultiplyAddSaturate>::GemmKernel;
         using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
     };
@@ -208,19 +211,21 @@ namespace sd_i8_gated {
     }
     template <class Types>
     static typename Types::Gemm::Arguments arguments(const Operation& op, float* output, bool metadata) {
-        const auto* x                            = metadata ? nullptr : static_cast<const int8_t*>(op.mat.input->data);
-        const auto* w                            = metadata ? nullptr : static_cast<const int8_t*>(op.mat.weight->data);
-        const auto* xs                           = metadata ? nullptr : op.mat.packed ? reinterpret_cast<const float*>(x + op.k * ((op.rows + 3) / 4 * 4))
-                                                                                      : static_cast<const float*>(op.mat.input_scale->data);
-        const auto* ws                           = metadata ? nullptr : static_cast<const float*>(op.mat.weight_scale->data);
-        const auto* gate                         = metadata ? nullptr : static_cast<const float*>(op.gate->data);
-        auto* residual                           = metadata ? nullptr : static_cast<float*>(op.residual->data);
-        typename Types::ScaleW::Arguments scales = {{{}, {xs, 0.f, {}}, {}}, {ws, 0.f, {}}, {}};
+        const auto* x                                 = metadata ? nullptr : static_cast<const int8_t*>(op.mat.input->data);
+        const auto* w                                 = metadata ? nullptr : static_cast<const int8_t*>(op.mat.weight->data);
+        const auto* xs                                = metadata ? nullptr : op.mat.packed ? reinterpret_cast<const float*>(x + op.k * ((op.rows + 3) / 4 * 4))
+                                                                                           : static_cast<const float*>(op.mat.input_scale->data);
+        const auto* ws                                = metadata ? nullptr : static_cast<const float*>(op.mat.weight_scale->data);
+        const auto* bias                              = metadata || !op.mat.bias ? nullptr : static_cast<const float*>(op.mat.bias->data);
+        const auto* gate                              = metadata ? nullptr : static_cast<const float*>(op.gate->data);
+        auto* residual                                = metadata ? nullptr : static_cast<float*>(op.residual->data);
+        typename Types::ScaleW::Arguments scales      = {{{}, {xs, 0.f, {}}, {}}, {ws, 0.f, {}}, {}};
+        typename Types::WithBias::Arguments with_bias = {scales, {bias, -0.f, {}}, {}};
         typename Types::Scaled::Arguments scaled;
-        if constexpr (std::is_same<typename Types::Scaled, typename Types::ScaleW>::value)
-            scaled = scales;
+        if constexpr (std::is_same<typename Types::Scaled, typename Types::WithBias>::value)
+            scaled = with_bias;
         else
-            scaled = {scales, {{op.scale}}, {}};
+            scaled = {with_bias, {{op.scale}}, {}};
         typename Types::Epilogue::Arguments epilogue = {{{scaled, {gate, 0.f, {}}, {}}, {residual, 0.f, {op.n, cute::_1{}, op.rows * op.n}}, {}}, {output, {op.n, cute::_1{}, op.rows * op.n}}};
         return {cutlass::gemm::GemmUniversalMode::kGemm, {int(op.rows), int(op.n), int(op.k)}, 1, epilogue, x, w, nullptr, nullptr, op.rows * op.k, op.n * op.k, 0, 0, op.k, op.k, 0, 0};
     }
@@ -229,6 +234,7 @@ namespace sd_i8_gated {
         size_t kernel_workspace                                                     = 0;
         size_t output_offset                                                        = 0;
         int occupancy                                                               = 0;
+        bool output_scratch                                                         = true;
         ggml_status (*launch)(Plan&, const Operation&, float*, void*, cudaStream_t) = nullptr;
     };
     template <class Types>
@@ -285,6 +291,19 @@ namespace sd_i8_gated {
         return op.rows >= 8192 ? configure<Config, false, true>(op, plan) : configure<Config, false, false>(op, plan);
     }
     static bool configure(const Operation& op, Plan& plan) {
+        if (op.scale == 1.f &&
+            op.rows >= 8192 && op.n >= 2048 && op.n <= 4096 && op.k >= 4096) {
+            if (op.k >= 2 * op.n) {
+                if (configure<TileConfig<128, 256, 64, 3, 4>, false, false>(op, plan))
+                    return true;
+            } else if (configure<TileConfig<128, 128, 64>, false, true>(op, plan)) {
+                return true;
+            }
+        }
+        if (op.scale == 1.f &&
+            op.rows >= 4096 && op.rows < 8192 && op.n == 3072 && (op.k == 3072 || op.k == 8192) &&
+            configure<TileConfig<128, 128, 64, 3, 4>, false, false>(op, plan))
+            return true;
         auto try_tile = [&](Tile tile) {
             switch (tile) {
                 case TILE_128_256:
@@ -324,7 +343,7 @@ namespace sd_i8_gated {
             const bool scaled    = producer->op == GGML_OP_SCALE;
             const auto* mat      = scaled ? producer->src[0] : producer;
             SDI8Operation op;
-            if (!sd_ggml_i8_describe(mat, &op) || op.input->type != GGML_TYPE_I8 || !op.weight_scale || op.bias)
+            if (!sd_ggml_i8_describe(mat, &op) || op.codebook || op.input->type != GGML_TYPE_I8 || !op.weight_scale)
                 continue;
             int scale_index = -1;
             for (int j = i - 1; j >= 0 && j >= i - 64; --j) {
@@ -354,7 +373,8 @@ namespace sd_i8_gated {
         for (int i = 0; i < std::min(available, 5); ++i)
             nodes[i] = ggml_graph_node(const_cast<ggml_cgraph*>(graph), first + i);
         SDI8Operation mat;
-        if (!sd_ggml_i8_describe(nodes[0], &mat) || mat.input->type != GGML_TYPE_I8 || !mat.weight_scale || mat.bias)
+        if (!sd_ggml_i8_describe(nodes[0], &mat) || mat.codebook || mat.input->type != GGML_TYPE_I8 || !mat.weight_scale ||
+            (mat.bias && !aligned(mat.bias)))
             return 0;
         const int64_t rows = ggml_nrows(nodes[0]), n = nodes[0]->ne[0], k = mat.weight->ne[0];
         if (rows < (small_rows_enabled(rows, n, k) ? 1 : 128) || rows > INT_MAX || n > INT_MAX || k > INT_MAX || n % 128 || k % 64 ||
@@ -397,23 +417,49 @@ namespace sd_i8_gated {
         return configure(describe(nodes, count), plan) ? count : 0;
 #endif
     }
-    static ggml_status prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void*) {
-        auto* plan   = new Plan;
-        *state       = plan;
-        plan->device = device_info(ggml_backend_get_device(backend));
-        if (!configure(describe(nodes, count), *plan))
-            return GGML_STATUS_FAILED;
-        *workspace = plan->output_offset + ggml_nbytes(nodes[count - 1]);
-        return GGML_STATUS_SUCCESS;
-    }
-    static void destroy(void* state, void*) {
-        delete static_cast<Plan*>(state);
+    static uintptr_t address(const ggml_tensor* tensor) {
+        size_t offset = 0;
+        while (tensor && !tensor->data && tensor->view_src) {
+            offset += tensor->view_offs;
+            tensor = tensor->view_src;
+        }
+        return tensor && tensor->data ? reinterpret_cast<uintptr_t>(tensor->data) + offset : 0;
     }
     static bool overlaps(const ggml_tensor* a, const ggml_tensor* b) {
         if (!b)
             return false;
-        const auto x = reinterpret_cast<uintptr_t>(a->data), y = reinterpret_cast<uintptr_t>(b->data);
+        const auto x = address(a), y = address(b);
+        if (!x || !y)
+            return false;
         return x <= y ? y - x < ggml_nbytes(a) : x - y < ggml_nbytes(b);
+    }
+    static bool needs_scratch(const ggml_tensor* dst, const Operation& op) {
+        if (address(dst) % 16 != 0)
+            return true;
+        for (const auto* input : {op.mat.weight, op.mat.input, op.mat.input_scale, op.mat.weight_scale, op.mat.bias, op.gate, op.residual, op.prefix}) {
+            if (input == op.residual && !op.prefix && address(input) == address(dst))
+                continue;
+            if (overlaps(dst, input))
+                return true;
+        }
+        return false;
+    }
+    static ggml_status prepare(ggml_backend_t backend, ggml_tensor* const* nodes, int count, void** state, size_t* workspace, void*) {
+        auto* plan    = new Plan;
+        *state        = plan;
+        plan->device  = device_info(ggml_backend_get_device(backend));
+        const auto op = describe(nodes, count);
+        if (!configure(op, *plan))
+            return GGML_STATUS_FAILED;
+        // Fusion dependencies keep external inputs live until this output is allocated.
+        const auto* dst         = nodes[count - 1];
+        const bool fresh_output = !dst->data && !dst->buffer && !dst->view_src;
+        plan->output_scratch    = !fresh_output && !(dst->data && !needs_scratch(dst, op));
+        *workspace              = plan->output_offset + (plan->output_scratch ? ggml_nbytes(dst) : 0);
+        return GGML_STATUS_SUCCESS;
+    }
+    static void destroy(void* state, void*) {
+        delete static_cast<Plan*>(state);
     }
     static ggml_status execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*) {
         auto& plan    = *static_cast<Plan*>(state);
@@ -424,14 +470,11 @@ namespace sd_i8_gated {
         ggml_ext_cuda_context context;
         if (!query || !query(execution->backend, &context) || context.device != plan.device.ordinal)
             return GGML_STATUS_FAILED;
-        auto stream   = static_cast<cudaStream_t>(context.stream);
-        auto* scratch = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
-        bool alias    = reinterpret_cast<uintptr_t>(dst->data) % 16 != 0;
-        for (const auto* input : {op.mat.weight, op.mat.input, op.mat.input_scale, op.mat.weight_scale, op.gate, op.residual, op.prefix}) {
-            if (input == op.residual && !op.prefix && input->data == dst->data)
-                continue;
-            alias |= overlaps(dst, input);
-        }
+        auto stream      = static_cast<cudaStream_t>(context.stream);
+        auto* scratch    = execution->workspace ? static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace)) : nullptr;
+        const bool alias = needs_scratch(dst, op);
+        if (alias && !plan.output_scratch)
+            return GGML_STATUS_FAILED;
         auto* output              = alias ? scratch + plan.output_offset : static_cast<char*>(dst->data);
         const size_t prefix_bytes = op.prefix ? ggml_nbytes(op.prefix) : 0;
         auto status               = plan.launch(plan, op, reinterpret_cast<float*>(output + prefix_bytes), scratch, stream);

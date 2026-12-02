@@ -37,6 +37,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cutlass/numeric_conversion.h>
+#include <algorithm>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
@@ -150,7 +151,7 @@ namespace sd_fattn_cute {
         }
     }
 
-    template <int Rows>
+    template <int Rows, bool Masked = false>
     struct Softmax {
         decltype(make_tensor<float>(Shape<Int<Rows>>{})) maximum, sum;
         template <bool First, typename Scores, typename Output>
@@ -180,8 +181,9 @@ namespace sd_fattn_cute {
                 }
 #pragma unroll
                 for (int n = 0; n < size<1>(scores); ++n) {
-                    const float value = exp2f(scores(m, n) * 1.4426950408889634f - next_max * 1.4426950408889634f);
-                    scores(m, n)      = value;
+                    const float safe_max = Masked && next_max == -INFINITY ? 0.f : next_max;
+                    const float value    = exp2f(scores(m, n) * 1.4426950408889634f - safe_max * 1.4426950408889634f);
+                    scores(m, n)         = value;
                     row_sum += value;
                 }
                 // Defer the four-lane sum reduction until the final output normalization.
@@ -196,7 +198,7 @@ namespace sd_fattn_cute {
                 float total = sum(m);
                 total += __shfl_xor_sync(0xffffffff, total, 2);
                 total += __shfl_xor_sync(0xffffffff, total, 1);
-                const float inverse = 1.f / total;
+                const float inverse = Masked && total == 0.f ? 0.f : 1.f / total;
 #pragma unroll
                 for (int n = 0; n < size<1>(output); ++n)
                     output(m, n) *= inverse;
@@ -236,9 +238,12 @@ namespace sd_fattn_cute {
         const cutlass::half_t *q, *k, *v;
         cutlass::half_t* o;
         int nq, nk, heads, kv_heads, dim;
+        float* output_f32  = nullptr;
+        float output_scale = 1.0f, output_bias = 0.0f;
+        bool scaled_output = false;
     };
 
-    template <int BM, int BN, int D = 128, bool FullDim = true, int Warps = 4>
+    template <int BM, int BN, int D = 128, bool FullDim = true, int Warps = 4, bool QRegs = false>
     __global__ __launch_bounds__(Warps * 32) void kernel(Params p) {
         using T       = Traits<BM, BN, D, Warps>;
         using Element = typename T::Element;
@@ -290,6 +295,11 @@ namespace sd_fattn_cute {
         copy_rows<false, true, FullDim>(global_copy, last_k, tKsK, tKVcKV, p.nk - block * BN, p.dim);
         cute::cp_async_fence();
         clear(acc_o);
+        if constexpr (QRegs) {
+            cute::cp_async_wait<0>();
+            __syncthreads();
+            cute::copy(copyQ, tSsQ, threadQ.retile_D(rQ));
+        }
         Softmax<2 * size<1>(acc_o)> softmax;
         auto step = [&](auto first_flag, int n) {
             constexpr bool First = decltype(first_flag)::value;
@@ -300,7 +310,7 @@ namespace sd_fattn_cute {
             auto v_tile = tVgV(_, _, _, n);
             copy_rows<!First, First, FullDim>(global_copy, v_tile, tVsV, tKVcKV, p.nk - n * BN, p.dim);
             cute::cp_async_fence();
-            gemm(acc_s, rQ, rK, tSsQ, tSsK, mma, copyQ, copyK, threadQ, threadK);
+            gemm<QRegs>(acc_s, rQ, rK, tSsQ, tSsK, mma, copyQ, copyK, threadQ, threadK);
             if constexpr (First) {
 #pragma unroll
                 for (int i = 0; i < size(acc_s); ++i) {
@@ -332,18 +342,34 @@ namespace sd_fattn_cute {
         auto tOrO    = threadO.retile_S(rO);
         auto tOsO    = threadO.partition_D(sO);
         cute::copy(copyO, tOrO, tOsO);
-        auto mO = make_tensor(make_gmem_ptr(p.o + int64_t(batch) * p.nq * p.heads * p.dim + int64_t(head) * p.dim),
-                              make_shape(p.nq, p.dim), make_stride(p.heads * p.dim, _1{}));
-        auto gO = local_tile(mO, Shape<Int<BM>, Int<D>>{}, make_coord(m_block, 0));
         typename T::OutputCopy output_copy;
         auto global_threadO = output_copy.get_thread_slice(tid);
         auto from_sO        = global_threadO.partition_S(sO);
-        auto to_gO          = global_threadO.partition_D(gO);
         auto output_id      = global_threadO.partition_D(make_identity_tensor(Shape<Int<BM>, Int<D>>{}));
         __syncthreads();
-        auto output_regs = make_tensor<Element>(shape(to_gO));
+        auto output_regs = make_tensor<Element>(shape(from_sO));
         cute::copy(output_copy, from_sO, output_regs);
-        copy_rows<false, false, FullDim>(output_copy, output_regs, to_gO, output_id, p.nq - m_block * BM, p.dim);
+        const int64_t output_offset = int64_t(batch) * p.nq * p.heads * p.dim + int64_t(head) * p.dim;
+        if (p.output_f32) {
+            auto float_copy = make_tiled_copy(Copy_Atom<AutoVectorizingCopyWithAssumedAlignment<128>, float>{},
+                                              typename T::GlobalLayout{}, Layout<Shape<_1, _8>>{});
+            auto mO         = make_tensor(make_gmem_ptr(p.output_f32 + output_offset), make_shape(p.nq, p.dim), make_stride(p.heads * p.dim, _1{}));
+            auto gO         = local_tile(mO, Shape<Int<BM>, Int<D>>{}, make_coord(m_block, 0));
+            auto to_gO      = float_copy.get_thread_slice(tid).partition_D(gO);
+            auto values     = make_tensor<float>(shape(output_regs));
+#pragma unroll
+            for (int i = 0; i < size(values); ++i) {
+                // Preserve the half-rounded attention result before applying the F32 epilogue.
+                const float value = float(output_regs(i));
+                values(i)         = p.scaled_output ? __fmaf_rn(value, p.output_scale, p.output_bias) : value;
+            }
+            copy_rows<false, false, FullDim>(float_copy, values, to_gO, output_id, p.nq - m_block * BM, p.dim);
+        } else {
+            auto mO    = make_tensor(make_gmem_ptr(p.o + output_offset), make_shape(p.nq, p.dim), make_stride(p.heads * p.dim, _1{}));
+            auto gO    = local_tile(mO, Shape<Int<BM>, Int<D>>{}, make_coord(m_block, 0));
+            auto to_gO = global_threadO.partition_D(gO);
+            copy_rows<false, false, FullDim>(output_copy, output_regs, to_gO, output_id, p.nq - m_block * BM, p.dim);
+        }
     }
 }
 
@@ -355,7 +381,8 @@ static __device__ __forceinline__ float convrot_h4_cuda(float a, float b, float 
     return __fadd_rn(__fadd_rn(__fadd_rn(a, b), c), d);
 }
 
-static __global__ void quantize_attention(const half* src, int8_t* dst, float* scales, int64_t k, int64_t rows, float input_scale, float input_bias) {
+template <bool Gated>
+static __global__ void quantize_attention(const half* src, int8_t* dst, float* scales, int64_t k, int64_t rows, float input_scale, float input_bias, const float* gates, int head_shift) {
     const int64_t row = blockIdx.x;
     const int tid     = threadIdx.x;
     if (row >= rows)
@@ -372,8 +399,14 @@ static __global__ void quantize_attention(const half* src, int8_t* dst, float* s
             float v[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const float value = __fmaf_rn(__half2float(src_row[group * group_size + j * 32 + lane]), input_scale, input_bias);
-                v[j]              = value * (1.0f / 16.0f);
+                const int64_t col = group * group_size + j * 32 + lane;
+                float value       = __half2float(src_row[col]);
+                if constexpr (Gated) {
+                    value = __fmul_rn(value, gates[row * (k >> head_shift) + (col >> head_shift)]);
+                } else {
+                    value = __fmaf_rn(value, input_scale, input_bias);
+                }
+                v[j] = value * (1.0f / 16.0f);
             }
             // One logical warp owns H256, keeping every butterfly in registers.
 #pragma unroll
@@ -543,23 +576,39 @@ static const ggml_tensor* graph_node(const ggml_cgraph* graph, int index) {
     return ggml_graph_node(const_cast<ggml_cgraph*>(graph), index);
 }
 
+static bool attention_output_view(const ggml_tensor* node, const ggml_tensor* attn) {
+    return node && (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE) &&
+           node->view_offs == 0 && ggml_is_contiguous(node) && ggml_nelements(node) == ggml_nelements(attn);
+}
+
+static bool attention_output_gate(const ggml_tensor* node, const ggml_tensor* attn) {
+    const auto* input = node->src[0];
+    const auto* gate  = node->src[1];
+    return node->op == GGML_OP_MUL && input && gate && input->type == GGML_TYPE_F32 &&
+           (attn->ne[0] == 64 || attn->ne[0] == 128) && gate->type == GGML_TYPE_F32 && ggml_is_contiguous(gate) &&
+           ggml_are_same_shape(input, attn) && ggml_are_same_shape(node, input) && ggml_is_contiguous(node) &&
+           gate->ne[0] == 1 && gate->ne[1] == input->ne[1] && gate->ne[2] == input->ne[2] && gate->ne[3] == input->ne[3];
+}
+
 static int output_fusion(ggml_backend_dev_t device, const ggml_cgraph* graph, int first) {
     const auto* attn     = graph_node(graph, first);
     const auto* previous = attn;
     const int total      = ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph));
     bool scaled          = false;
+    bool gated           = false;
     for (int count = 1; count < 8 && first + count < total; ++count) {
         const auto* node = graph_node(graph, first + count);
         int convrot_group;
         if (node->src[0] != previous)
             break;
-        if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE) {
-            if (node->view_offs || !ggml_is_contiguous(node) || ggml_nelements(node) != ggml_nelements(attn))
-                break;
-        } else if (node->op == GGML_OP_SCALE && !scaled) {
+        if (attention_output_view(node, attn)) {
+            // The shape-only nodes preserve the flattened row order.
+        } else if (node->op == GGML_OP_SCALE && !scaled && !gated) {
             if (!ggml_is_contiguous(node) || !ggml_are_same_shape(previous, node))
                 break;
             scaled = true;
+        } else if (!gated && !scaled && attention_output_gate(node, attn)) {
+            gated = true;
         } else if (sd_ggml_convrot_describe(node, &convrot_group)) {
             if (convrot_group == 256 && previous->ne[0] % 256 == 0 &&
                 size_t(previous->ne[0]) * sizeof(float) + 128 <= cuda_device(device)->properties.sharedMemPerBlockOptin)
@@ -577,6 +626,26 @@ static int output_fusion(ggml_backend_dev_t device, const ggml_cgraph* graph, in
     return 1;
 }
 
+static int attention_hidden_rope_offset(const ggml_cgraph* graph, int first) {
+    const int count = ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph));
+    if (first + 4 >= count)
+        return 0;
+    const auto* norm = graph_node(graph, first);
+    const auto* rope = graph_node(graph, first + 3);
+    if (!sd_cuda::hidden_rope_fusion_supports(norm, graph_node(graph, first + 1), graph_node(graph, first + 2), rope))
+        return 0;
+    const auto* query = rope;
+    for (int i = first + 4; i < count && i < first + 12; ++i) {
+        const auto* node = graph_node(graph, i);
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[0] == query)
+            return sd_cuda::hidden_rope_head_major(query, norm, rope) ? i - first : 0;
+        if (!sd_cuda::hidden_rope_view_of(node, query))
+            break;
+        query = node;
+    }
+    return 0;
+}
+
 static int attention_match(ggml_backend_dev_t device, const ggml_cgraph* graph, int first, void*) {
     if (!fusion_enabled())
         return 0;
@@ -589,11 +658,14 @@ static int attention_match(ggml_backend_dev_t device, const ggml_cgraph* graph, 
             return 0;
         offset = 5;
     } else if (graph_node(graph, first)->op == GGML_OP_RMS_NORM) {
-        if (first + 3 >= ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)) ||
-            !sd_cuda::rope_fusion_supports(graph_node(graph, first), graph_node(graph, first + 1), graph_node(graph, first + 2)) ||
-            graph_node(graph, first + 3)->src[0] != graph_node(graph, first + 2))
-            return 0;
-        offset = 3;
+        offset = attention_hidden_rope_offset(graph, first);
+        if (!offset) {
+            if (first + 3 >= ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)) ||
+                !sd_cuda::rope_fusion_supports(graph_node(graph, first), graph_node(graph, first + 1), graph_node(graph, first + 2)) ||
+                graph_node(graph, first + 3)->src[0] != graph_node(graph, first + 2))
+                return 0;
+            offset = 3;
+        }
     }
     if (!attention_selected(device, graph_node(graph, first + offset)))
         return 0;
@@ -604,19 +676,54 @@ static int attention_match(ggml_backend_dev_t device, const ggml_cgraph* graph, 
 static void attention_optimize(ggml_backend_dev_t device, ggml_cgraph* graph, void*) {
     if (!fusion_enabled())
         return;
+    const int total = ggml_graph_n_nodes(graph);
+    for (int i = 1; i < total; ++i) {
+        const auto* mul = graph_node(graph, i);
+        if (mul->op != GGML_OP_MUL)
+            continue;
+        const auto* attn = mul->src[0];
+        while (attention_output_view(attn, mul)) {
+            attn = attn->src[0];
+        }
+        if (!attn || !attention_selected(device, attn) || !attention_output_gate(mul, attn))
+            continue;
+        for (int j = i - 1; j >= 0 && j >= i - 48; --j) {
+            if (graph_node(graph, j) != attn)
+                continue;
+            int end = j + 1;
+            while (end < i && attention_output_view(graph_node(graph, end), attn) &&
+                   graph_node(graph, end)->src[0] == graph_node(graph, end - 1)) {
+                ++end;
+            }
+            if (end < i && graph_node(graph, end - 1) == mul->src[0])
+                ggml_ext_graph_delay(graph, j, end - j, i);
+            break;
+        }
+    }
     for (int i = 3; i < ggml_graph_n_nodes(const_cast<ggml_cgraph*>(graph)); ++i) {
         const auto* attn = graph_node(graph, i);
         if (!attention_selected(device, attn))
             continue;
-        for (int j = i - 3; j >= 0 && j >= i - 32; --j) {
-            if (attn->src[0] == graph_node(graph, j + 2) &&
-                sd_cuda::rope_fusion_supports(graph_node(graph, j), graph_node(graph, j + 1), graph_node(graph, j + 2))) {
-                if (j >= 2 && sd_cuda_i8_rope_supports(device, graph_node(graph, j - 2), graph_node(graph, j - 1), graph_node(graph, j), graph_node(graph, j + 1), graph_node(graph, j + 2)) &&
-                    ggml_ext_graph_delay(graph, j - 2, 5, i))
-                    break;
-                ggml_ext_graph_delay(graph, j, 3, i);
-                break;
+        const auto* query = attn->src[0];
+        for (int j = i - 1; j >= 2 && j >= i - 48; --j) {
+            if (graph_node(graph, j) != query)
+                continue;
+            int rope = j;
+            while (rope > 3 && sd_cuda::hidden_rope_view_of(graph_node(graph, rope), graph_node(graph, rope - 1))) {
+                --rope;
             }
+            if (rope >= 3 && j - rope < 8 &&
+                sd_cuda::hidden_rope_fusion_supports(graph_node(graph, rope - 3), graph_node(graph, rope - 2),
+                                                     graph_node(graph, rope - 1), graph_node(graph, rope)) &&
+                sd_cuda::hidden_rope_head_major(query, graph_node(graph, rope - 3), graph_node(graph, rope))) {
+                ggml_ext_graph_delay(graph, rope - 3, j - rope + 4, i);
+            } else if (sd_cuda::rope_fusion_supports(graph_node(graph, j - 2), graph_node(graph, j - 1), query)) {
+                if (j >= 4 && sd_cuda_i8_rope_supports(device, graph_node(graph, j - 4), graph_node(graph, j - 3), graph_node(graph, j - 2), graph_node(graph, j - 1), query) &&
+                    ggml_ext_graph_delay(graph, j - 4, 5, i))
+                    break;
+                ggml_ext_graph_delay(graph, j - 2, 3, i);
+            }
+            break;
         }
     }
 }
@@ -624,17 +731,35 @@ static void attention_optimize(ggml_backend_dev_t device, ggml_cgraph* graph, vo
 struct AttentionPlan {
     int index;
     size_t offsets[4];
+    bool direct_output;
 };
 
+static bool attention_direct_input(const ggml_tensor* src) {
+    size_t offset     = 0;
+    const auto* owner = src;
+    while (!owner->data && owner->view_src) {
+        offset += owner->view_offs;
+        owner = owner->view_src;
+    }
+    return src->type == GGML_TYPE_F16 && ggml_is_contiguous(src) && (uintptr_t(owner->data) + offset) % 16 == 0;
+}
+
 static ggml_status attention_prepare(ggml_backend_t, ggml_tensor* const* nodes, int count, void** state, size_t* workspace_size, void*) {
-    auto* plan  = new AttentionPlan{};
-    *state      = plan;
-    plan->index = ggml_ext_op_get(nodes[0]) == sd_ggml_i8_op() ? 5 : nodes[0]->op == GGML_OP_RMS_NORM ? 3
-                                                                                                      : 0;
+    auto* plan = new AttentionPlan{};
+    *state     = plan;
+    while (plan->index < count && nodes[plan->index]->op != GGML_OP_FLASH_ATTN_EXT) {
+        ++plan->index;
+    }
     GGML_ASSERT(plan->index < count);
-    const auto* attn = nodes[plan->index];
-    size_t size      = 0;
+    const auto* attn    = nodes[plan->index];
+    const auto* dst     = nodes[count - 1];
+    plan->direct_output = dst->type == GGML_TYPE_F32 && !dst->data && !dst->buffer && !dst->view_src;
+    size_t size         = 0;
     for (int i = 0; i < 4; ++i) {
+        if ((i > 0 && i < 3 && attention_direct_input(attn->src[i])) || (i == 3 && plan->direct_output)) {
+            plan->offsets[i] = SIZE_MAX;
+            continue;
+        }
         plan->offsets[i]   = size;
         const size_t bytes = size_t(ggml_nelements(i < 3 ? attn->src[i] : attn)) * sizeof(half);
         size += (bytes + 255) / 256 * 256;
@@ -643,9 +768,9 @@ static ggml_status attention_prepare(ggml_backend_t, ggml_tensor* const* nodes, 
     return GGML_STATUS_SUCCESS;
 }
 
-template <int D, bool FullDim>
+template <int D, bool FullDim, bool QRegs = false>
 static cudaError_t attention_launch(const ggml_ext_cuda_context& context, const sd_fattn_cute::Params& p, int64_t batches) {
-    auto kernel                = sd_fattn_cute::kernel<64, 64, D, FullDim>;
+    auto kernel                = sd_fattn_cute::kernel<64, 64, D, FullDim, 4, QRegs>;
     constexpr int shared_bytes = sd_fattn_cute::Traits<64, 64, D>::SharedBytes;
     static std::mutex mutex;
     static std::unordered_map<int, bool> initialized;
@@ -668,11 +793,12 @@ static cudaError_t attention_launch(const ggml_ext_cuda_context& context, const 
 }
 
 static ggml_status attention_execute(const ggml_ext_execution_context* execution, ggml_tensor* const* nodes, int count, void* state, void*) {
-    const auto& plan = *static_cast<AttentionPlan*>(state);
-    const auto* attn = nodes[plan.index];
-    auto device      = ggml_backend_get_device(execution->backend);
-    auto reg         = ggml_backend_dev_backend_reg(device);
-    auto query       = reinterpret_cast<ggml_ext_cuda_context_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_cuda_context_v1"));
+    const auto& plan       = *static_cast<AttentionPlan*>(state);
+    const auto* attn       = nodes[plan.index];
+    auto device            = ggml_backend_get_device(execution->backend);
+    const auto& properties = cuda_device(device)->properties;
+    auto reg               = ggml_backend_dev_backend_reg(device);
+    auto query             = reinterpret_cast<ggml_ext_cuda_context_fn>(ggml_backend_reg_get_proc_address(reg, "ggml_ext_cuda_context_v1"));
     ggml_ext_cuda_context context;
     if (!query || !query(execution->backend, &context))
         return GGML_STATUS_FAILED;
@@ -680,12 +806,15 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
     auto* base  = static_cast<char*>(ggml_backend_buffer_get_base(execution->workspace));
     half* work[4];
     for (int i = 0; i < 4; ++i)
-        work[i] = reinterpret_cast<half*>(base + plan.offsets[i]);
+        work[i] = plan.offsets[i] == SIZE_MAX ? nullptr : reinterpret_cast<half*>(base + plan.offsets[i]);
     const half* inputs[3] = {work[0], work[1], work[2]};
     for (int i = 0; i < 3; ++i) {
         const auto* src   = attn->src[i];
         const float scale = i == 0 ? param_f32(attn, 0) : 1.0f;
-        if (i == 0 && plan.index == 5) {
+        if (i == 0 && plan.index >= 4 && nodes[0]->op == GGML_OP_RMS_NORM) {
+            if (sd_cuda::hidden_rope_launch(stream, nodes, work[0], true, scale) != cudaSuccess)
+                return GGML_STATUS_FAILED;
+        } else if (i == 0 && plan.index == 5) {
             if (sd_cuda_i8_rope_launch(stream, nodes, work[0], scale) != cudaSuccess)
                 return GGML_STATUS_FAILED;
         } else if (i == 0 && plan.index == 3) {
@@ -694,6 +823,8 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
         } else if (i != 0 && src->type == GGML_TYPE_F16 && ggml_is_contiguous(src) && uintptr_t(src->data) % 16 == 0) {
             inputs[i] = static_cast<const half*>(src->data);
         } else {
+            if (!work[i])
+                return GGML_STATUS_FAILED;
             auto kernel = src->type == GGML_TYPE_F16 ? copy_to_half<half> : copy_to_half<float>;
             kernel<<<(ggml_nelements(src) + 255) / 256, 256, 0, stream>>>(static_cast<const char*>(src->data), work[i],
                                                                           ggml_nelements(src), src->ne[0], src->ne[1], src->ne[2], src->nb[1], src->nb[2], src->nb[3], scale);
@@ -701,12 +832,29 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
         if (cudaGetLastError() != cudaSuccess)
             return GGML_STATUS_FAILED;
     }
-    const auto* q           = attn->src[0];
-    const auto* k           = attn->src[1];
+    const auto* q = attn->src[0];
+    const auto* k = attn->src[1];
+    auto* dst     = nodes[count - 1];
+    float scale = 1.0f, bias = 0.0f;
+    const float* gates = nullptr;
+    for (int i = plan.index + 1; i < count; ++i) {
+        if (nodes[i]->op == GGML_OP_SCALE) {
+            scale = param_f32(nodes[i], 0);
+            bias  = param_f32(nodes[i], 1);
+        } else if (nodes[i]->op == GGML_OP_MUL) {
+            gates = static_cast<const float*>(nodes[i]->src[1]->data);
+        }
+    }
     sd_fattn_cute::Params p = {reinterpret_cast<const cutlass::half_t*>(inputs[0]),
                                reinterpret_cast<const cutlass::half_t*>(inputs[1]), reinterpret_cast<const cutlass::half_t*>(inputs[2]),
                                reinterpret_cast<cutlass::half_t*>(work[3]), int(q->ne[1]), int(k->ne[1]), int(q->ne[2]), int(k->ne[2]), int(q->ne[0])};
-    cudaError_t error       = cudaErrorInvalidValue;
+    if (plan.direct_output) {
+        p.output_f32    = static_cast<float*>(dst->data);
+        p.output_scale  = scale;
+        p.output_bias   = bias;
+        p.scaled_output = dst->op == GGML_OP_SCALE;
+    }
+    cudaError_t error = cudaErrorInvalidValue;
     switch (padded_dim(p.dim)) {
         case 64:
             error = attention_launch<64>(context, p, q->ne[3]);
@@ -721,7 +869,10 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
             error = attention_launch<112, true>(context, p, q->ne[3]);
             break;
         case 128:
-            error = attention_launch<128>(context, p, q->ne[3]);
+            error = p.dim == 128 && p.nq >= 4096 && p.nk >= 4096 &&
+                            properties.major == 8 && properties.minor == 9
+                        ? attention_launch<128, true, true>(context, p, q->ne[3])
+                        : attention_launch<128>(context, p, q->ne[3]);
             break;
         case 192:
             error = attention_launch<192>(context, p, q->ne[3]);
@@ -732,25 +883,21 @@ static ggml_status attention_execute(const ggml_ext_execution_context* execution
     }
     if (error != cudaSuccess)
         return GGML_STATUS_FAILED;
-    float scale = 1.0f, bias = 0.0f;
-    for (int i = plan.index + 1; i < count; ++i) {
-        if (nodes[i]->op == GGML_OP_SCALE) {
-            scale = param_f32(nodes[i], 0);
-            bias  = param_f32(nodes[i], 1);
-        }
-    }
-    auto* dst = nodes[count - 1];
+    if (plan.direct_output)
+        return GGML_STATUS_SUCCESS;
     int convrot_group;
     if (sd_ggml_convrot_describe(dst, &convrot_group)) {
         const int64_t width = dst->src[0]->ne[0], rows = ggml_nrows(dst->src[0]), padded_rows = (rows + 3) / 4 * 4;
         auto* packed = static_cast<int8_t*>(dst->data);
         if (rows != padded_rows && cudaMemsetAsync(packed + width * rows, 0, width * (padded_rows - rows), stream) != cudaSuccess)
             return GGML_STATUS_FAILED;
-        if (cudaFuncSetAttribute(quantize_attention, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 int(cuda_device(device)->properties.sharedMemPerBlockOptin - 128)) != cudaSuccess)
+        auto quantize = gates ? quantize_attention<true> : quantize_attention<false>;
+        if (cudaFuncSetAttribute(quantize, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 int(properties.sharedMemPerBlockOptin - 128)) != cudaSuccess)
             return GGML_STATUS_FAILED;
-        quantize_attention<<<rows, 256, width * sizeof(float), stream>>>(work[3], packed,
-                                                                         reinterpret_cast<float*>(packed + width * padded_rows), width, rows, scale, bias);
+        quantize<<<rows, 256, width * sizeof(float), stream>>>(work[3], packed,
+                                                               reinterpret_cast<float*>(packed + width * padded_rows), width, rows, scale, bias,
+                                                               gates, q->ne[0] == 128 ? 7 : 6);
     } else {
         copy_from_half<<<(ggml_nelements(attn) + 255) / 256, 256, 0, stream>>>(work[3], static_cast<float*>(dst->data), ggml_nelements(attn), scale, bias, dst->op == GGML_OP_SCALE);
     }
@@ -762,7 +909,18 @@ static void attention_destroy(void* state, void*) {
 }
 
 void sd_ggml_register_cuda_attention(ggml_backend_dev_t device) {
-    if (!cuda_device(device))
+    const auto* info = cuda_device(device);
+    if (!info || info->properties.major < 8)
+        return;
+    int previous;
+    if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(info->ordinal) != cudaSuccess)
+        return;
+    cudaFuncAttributes attributes{};
+    const auto error    = cudaFuncGetAttributes(&attributes, sd_fattn_cute::kernel<64, 64>);
+    const auto restored = cudaSetDevice(previous);
+    // JIT preserves instruction guards from the original PTX architecture.
+    if (restored != cudaSuccess || error != cudaSuccess ||
+        std::min(attributes.binaryVersion, attributes.ptxVersion) < 80)
         return;
     ggml_ext_kernel_desc desc = {};
     desc.abi_version          = GGML_EXT_ABI_VERSION;
@@ -790,3 +948,5 @@ void sd_ggml_register_cuda_attention(ggml_backend_dev_t device) {
     desc.priority  = 400;
     GGML_ASSERT(ggml_ext_register_kernel_ex(device, &desc, GGML_EXT_KERNEL_CAPTURE_SAFE | GGML_EXT_KERNEL_REPLAY_REUSABLE));
 }
+
+#include "window_attention.cuh"
