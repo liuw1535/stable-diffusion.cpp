@@ -2,8 +2,13 @@ name: Build CUDA (ubuntu-22.04 amd64)
 
 on:
   push:
+    branches: ['**']
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-cuda:
@@ -64,3 +69,13 @@ jobs:
           name: sdcpp-cuda-ubuntu2204-amd64
           path: sdcpp.tar.gz
           if-no-files-found: error
+
+      - name: Publish to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          files: sdcpp.tar.gz
+          generate_release_notes: true
+          fail_on_unmatched_files: true
