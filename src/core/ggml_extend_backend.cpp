@@ -1,4 +1,6 @@
 #include "core/ggml_extend_backend.h"
+
+#include "core/alloc_status.h"
 #include "core/ggml_extensions.h"
 
 #include <algorithm>
@@ -483,6 +485,36 @@ static ggml_backend_t init_named_backend(const std::string& name) {
     return ggml_backend_init_by_name(resolved.c_str(), nullptr);
 }
 
+bool sd_device_memory(const char* device, size_t* free_bytes, size_t* total_bytes) {
+    if (device == nullptr || free_bytes == nullptr || total_bytes == nullptr) {
+        return false;
+    }
+#ifdef SD_USE_CUDA
+    // ggml's device discovery and memory query can leave another GPU selected
+    // on the calling thread.
+    CUcontext previous = nullptr;
+    if (cuCtxGetCurrent(&previous) != CUDA_SUCCESS) {
+        previous = nullptr;
+    }
+#endif
+    if (ggml_backend_dev_count() == 0) {
+        ggml_backend_load_all();
+    }
+    ggml_backend_dev_t dev = resolve_device_by_name(device);
+    if (dev != nullptr) {
+        *free_bytes  = 0;
+        *total_bytes = 0;
+        ggml_backend_dev_memory(dev, free_bytes, total_bytes);
+    }
+#ifdef SD_USE_CUDA
+    CUcontext current = nullptr;
+    if (cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != previous) {
+        cuCtxSetCurrent(previous);
+    }
+#endif
+    return dev != nullptr;
+}
+
 bool sd_backend_is_cpu(ggml_backend_t backend) {
     if (backend == nullptr) {
         return false;
@@ -501,6 +533,13 @@ bool sd_backend_is_cpu(ggml_backend_t backend) {
         it = is_cpu_by_device.emplace(dev, ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU).first;
     }
     return it->second;
+}
+
+sd::AllocStatus sd::backend_alloc_failure(ggml_backend_t backend) {
+    if (backend == nullptr) {
+        return AllocStatus::Failed;
+    }
+    return sd_backend_is_cpu(backend) ? AllocStatus::AllocFailed : AllocStatus::DeviceAllocFailed;
 }
 
 static int cuda_compiled_arch(ggml_backend_t backend) {
@@ -910,6 +949,77 @@ bool sd_parse_flash_attention_assignment(const std::string& spec, SDBackendAssig
 
 bool sd_parse_conv_direct_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error) {
     return parse_operation_assignment(spec, assignment, error, true);
+}
+
+bool sd_parse_attn_type_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error) {
+    if (assignment == nullptr) {
+        return false;
+    }
+    auto normalize = [&](std::string type, std::string* out) {
+        type = lower_copy(trim_copy(type));
+        if (type == "i8") {
+            type = "int8";
+        }
+        if (type != "auto" && type != "flash" && type != "sage" && type != "int8" && type != "off") {
+            if (error != nullptr) {
+                *error = "invalid attention type '" + type + "': expected auto, flash, sage, int8 (i8), or off";
+            }
+            return false;
+        }
+        *out = type;
+        return true;
+    };
+    SDBackendAssignment result;
+    result.set_default("auto");
+    for (const std::string& part : split_copy(spec, ',')) {
+        SDBackendAssignment entry;
+        if (!sd_parse_backend_assignment(part, &entry, error)) {
+            return false;
+        }
+        std::string type;
+        if (!entry.default_name.empty()) {
+            if (!normalize(entry.default_name, &type)) {
+                return false;
+            }
+            result.set_default(type);
+        }
+        for (const auto& setting : entry.module_names) {
+            switch (setting.first) {
+                case SDBackendModule::DIFFUSION:
+                case SDBackendModule::VAE:
+                case SDBackendModule::CONTROL_NET:
+                case SDBackendModule::TE:
+                case SDBackendModule::CLIP_VISION:
+                case SDBackendModule::AUDIO_ENCODER:
+                    break;
+                default:
+                    if (error != nullptr) {
+                        *error = std::string("attention type is not configurable for module '") + sd_backend_module_name(setting.first) + "'";
+                    }
+                    return false;
+            }
+            if (!normalize(setting.second, &type)) {
+                return false;
+            }
+            if (setting.first != SDBackendModule::DIFFUSION && (type == "sage" || type == "int8")) {
+                if (error != nullptr) {
+                    *error = "attention type '" + type + "' is only implemented for the diffusion model, not '" + sd_backend_module_name(setting.first) + "'";
+                }
+                return false;
+            }
+            result.set_module(setting.first, type);
+        }
+    }
+    *assignment = std::move(result);
+    return true;
+}
+
+std::string sd_attn_type_for_module(const SDBackendAssignment& assignment, SDBackendModule module) {
+    const std::string type = assignment.get(module);
+    if (module != SDBackendModule::DIFFUSION && (type == "sage" || type == "int8")) {
+        return "auto";
+    }
+    return type.empty() ? "auto" : type;
 }
 
 bool sd_parse_linear_type_assignment(const std::string& spec, SDBackendAssignment* assignment, std::string* error) {

@@ -94,7 +94,7 @@ fn main() {
   functions return `void`; using them in assignments, arguments, containers
   or returned expressions is a compile-time error.
 - Strings use JSON escaping. Comments start with `#` or `//`, on their own line
-  or after code. Only `# version: ...` is reserved for the file's version header.
+  or after code. Use `# version: ...` to declare the script version.
   Semicolons are optional. Lists use `[a, b]`. A dictionary (`dict`) groups
   named values using `{name = value, ...}`. Access a field with `dict_value.name`.
   A prompt condition contains the fields supplied by its encoder. Reading an
@@ -235,6 +235,18 @@ depends on a new capability or fix. Each complete C API entry template declares
 its own minimum, which also covers the helpers it includes. The rendered header
 is part of the source retained in `generation_info` and embedded in generation
 metadata when enabled.
+
+### Model sources
+
+A `# model-source:` comment in the script header records a model file's local
+`path` and download `url`. Use one comment per file. Write both values as
+double-quoted strings with DGL escapes and separate fields with commas. The
+optional `sha256` field is an unquoted 64-digit hexadecimal SHA-256 digest.
+
+Declarations with a digest can be used for automatic downloads. See the
+[SD 1.5 example](dgl/sd/sd1-5-txt2img.dgl),
+[CLI usage](../examples/cli/README.md#automatic-dgl-model-downloads), and
+[server setup](../examples/server/README.md#dgl-model-downloads).
 
 ### Built-in functions
 
@@ -540,14 +552,23 @@ a separate file. `path` selects the main text encoder weights; use `clip_l_path`
 `clip_g_path` and `t5_path` when those components are in separate files.
 
 Component loaders accept `backend`, `params_backend`,
-`wtype`, `tensor_type_rules`, `split_mode`, `flash_attn_mode`, `conv_direct_mode`
-plus `sage_attn`. Pass one setting per loader parameter.
-Use `"auto"`, `"on"` or `"off"` for `flash_attn_mode` and `conv_direct_mode`.
+`wtype`, `tensor_type_rules`, `split_mode`, `attn_type` and `conv_direct_mode`.
+Pass one setting per loader parameter. `attn_type` accepts `"auto"`, `"flash"`,
+`"sage"`, `"int8"` (alias `"i8"`) or `"off"`; `"sage"` and `"int8"` select CUDA
+quantized attention in DiT and AnimateDiff models, and other loaders treat them as
+`"auto"`. See [SageAttention](guides/sage_attention.md). `conv_direct_mode` accepts
+`"auto"`, `"on"` or `"off"`. The former `flash_attn_mode` (`"auto"`, `"on"`, `"off"`)
+and `sage_attn` parameters remain as aliases; they are used when `attn_type` is
+`"auto"`, and each one that conflicts with a non-auto `attn_type` is an error;
+`flash_attn_mode = "on"` agrees with `"sage"` and `"int8"`. Alongside
+`sage_attn` or a quantized `attn_type`, `flash_attn_mode` selects attention for
+loaders without quantized attention.
 These options apply only to the model returned by that loader. For example:
 
 ```dgl
-unet = load_unet("sdxl.safetensors", flash_attn_mode = "on", conv_direct_mode = "off")
-vae = load_vae("sdxl.safetensors", flash_attn_mode = "off", conv_direct_mode = "on", conv_scale = 0.03125)
+unet = load_unet("sdxl.safetensors", attn_type = "flash", conv_direct_mode = "off")
+vae = load_vae("sdxl.safetensors", attn_type = "off", conv_direct_mode = "on", conv_scale = 0.03125)
+dit = load_dit("krea2.safetensors", attn_type = "int8")
 ```
 
 To place two components separately, set `backend = "cpu"` on the text encoder
@@ -992,14 +1013,14 @@ observer = preview(decoder = tae)
 latent = sample(start, sigmas, predict = guided, rng = rng, observer = observer)
 ```
 
-`preview()` needs no decoder for latent projection. The context's preview
-callback selects the mode, interval and noisy or denoised previews. A sampling
+`preview()` needs no decoder for latent projection. The context's progress
+options select the mode, interval and noisy or denoised previews. A sampling
 call without an observer uses a shared projection preview observer. Without a
 decoder, preview falls back to projection. An explicit observer is only needed
 to supply a decoder or custom preview settings. An observer can be reused
 across sampling calls; each call has its own observation state. The observer
 retains its decoder, and decoding resources are acquired only for a selected
-preview and released afterwards. Without an enabled preview callback, it
+preview and released afterwards. With previews disabled, it
 performs no preview decoding.
 
 ### Media dimensions
@@ -1512,7 +1533,9 @@ fn main() {
   `start_sigma` and `end_sigma` bounds.
   [Classic and Plus use different vision inputs](models/ip_adapter.md#dgl).
 - [PuLID](dgl/pulid/pulid-flux1-schnell.dgl) loads the attention weights with
-  `pulid::load` and the precomputed identity with `pulid::load_embedding`.
+  `pulid::load` and the precomputed `.npy` identity with `tensor::load`.
+  See [PuLID embedding preparation](models/pulid.md#prepare-the-identity-embedding)
+  for converting existing `.pulidembd` files.
   `pulid::apply(condition, pulid, embedding)` binds an identity to one
   predictor branch. Set its `strength` and optional `start_sigma` and
   `end_sigma` bounds.
@@ -1667,7 +1690,6 @@ argument order, defaults and result fields are unchanged:
 | `encode_photomaker_prompt` | `photomaker::encode_prompt` |
 | `apply_photomaker` | `photomaker::apply` |
 | `load_pulid` | `pulid::load` |
-| `load_pulid_embedding` | `pulid::load_embedding` |
 | `apply_pulid` | `pulid::apply` |
 | `load_animatediff` | `animatediff::load` |
 | `apply_animatediff` | `animatediff::apply` |
@@ -1737,7 +1759,9 @@ systems, string bindings can carry native path bytes, including paths that
 cannot be written as UTF-8 source literals. Byte bindings copy the buffers
 into DGL-owned storage, including embedded zero bytes.
 A null byte pointer is valid for an empty buffer. Use `sd_dgl_check` for
-standalone scripts or scripts with tensor parameters.
+standalone scripts or scripts with tensor parameters. Use `sd_dgl_check_inputs`
+to validate source against the names and kinds in an input array before running
+the script. This check needs no context and does not copy input values.
 
 ```c
 /* bytes and length describe an encoded image read by the host. */
@@ -1811,8 +1835,10 @@ the capacity changes.
 
 ### File access and memory budgets
 
-Install a file access callback with `sd_dgl_ctx_set_file_access_callback` before
-running scripts in a context. The callback receives a UTF-8 path and an access
+Install a file access callback with `sd_dgl_ctx_set_file_access_callback` on an
+idle context. The setter returns `sd_status_t`. A DGL context borrowed from
+`sd_ctx_get_dgl_ctx()` shares its file access policy with generation and model
+probing. The callback receives a UTF-8 path and an access
 type for input reads, model reads or writes. Returning false ends the run with a
 file access error. Keep its user data valid throughout the run. Model reads
 include checkpoints, referenced shards and external tokenizers. Without a
@@ -1849,14 +1875,16 @@ are released after use.
 
 `max_ram` caps allocated host weight buffers across the context, including
 pinned host buffers used by CUDA. Set it in GiB with `sd_dgl_ctx_set`.
-A value of `0` disables the explicit cap and keeps the system memory pressure
-check, which subtracts 1 GiB from the available RAM reported by the OS.
-On Windows, this also accounts for the remaining commit capacity, including
-CUDA weight staging, prefetch, and compute buffer allocations under WDDM. Device
-allocations reserve commit capacity without charging their size to physical RAM. Graph
-metadata allocations request space from the same memory manager and can reclaim
-idle weights before creating a scheduler. Temporary graph memory does not count
-against the host weight limit.
+A value of `0` disables the explicit cap. The memory manager uses the OS memory
+estimate with 1 GiB of headroom to choose weight placement, skip prefetch, and
+reclaim idle allocations. On Windows the estimate includes the current process's
+remaining commit and the pending commit for CUDA buffers under WDDM. If required
+weight or workspace buffers still exceed the estimate after reclamation, the
+manager warns and tries the allocation within any configured limit. Scheduler
+metadata still needs enough reported host memory because GGML can abort on
+allocation failure there. Graph measurement can fall back to smaller segments
+when segmentation is available. Temporary graph memory does not count against
+the host weight limit.
 For CPU execution, automatic placement checks weight storage against this cap
 and separately checks weights plus workspace against available system memory.
 Lowering the cap trims idle weights immediately. Before a new allocation,
@@ -1881,7 +1909,7 @@ Each run prepares one weight-placement plan for the graph, including models
 already cached in the context. Compilation tracks actual model use separately
 from metadata queries and model captures. For example, `latent_shape` does not
 need VAE weights, while a VAE preview observer keeps the decoder in the sampling
-working set when VAE/TAE preview callbacks are enabled. Unrelated scalar
+working set when the progress options enable VAE/TAE previews. Unrelated scalar
 operations do not change the model-use phases.
 
 If a loader omits `backend`, the run compares available GPU budgets before
@@ -1908,24 +1936,24 @@ allocation checks.
 
 ### Progress, preview and cancellation
 
-Register callbacks on an idle context with `sd_dgl_ctx_set_progress_callback`
-and `sd_dgl_ctx_set_preview_callback`. They run synchronously on the executing
-thread and receive events for that context's current run. A null callback
-clears the registration. The sampling pass counter starts at one on each
-run. Progress can report model loading in tensors, sampling in steps, video
-upscaling in frames, or a stage with no known total.
-Without a progress callback, the DGL execution layer displays sampling and
-weight-loading progress bars. Set `sd_dgl_ctx_set(ctx, "console_progress", "on")`
-on an idle context to display those bars alongside a progress callback.
+Register a callback on an idle context with `sd_dgl_ctx_set_progress_callback`.
+It uses the same event and options as the [generation C API](guides/c_api.md#progress-and-previews).
+It runs synchronously on the executing thread. A null callback clears the
+registration. Progress can report model loading in tensors, sampling in steps,
+tiling in tiles, video upscaling in frames, or a stage with no known total.
+Without a callback, DGL displays its built-in progress bars.
+Set `sd_progress_options_t.console_progress` to display the bars alongside a callback.
 
 The default observer handles previews. Preview mode `proj` uses latent projection. Modes `tae` and `vae`
 use the decoder supplied to `preview(decoder=...)`, falling back to projection. A positive interval
 previews each matching completed logical step. Intermediate model evaluations,
 such as Heun's first evaluation, do not produce duplicate previews or progress
 events. Zero previews the final step of the first sampling pass.
-A negative interval selects the step at its absolute value. The callback
-receives the pass number, total steps and borrowed frame tensors. Use
-`sd_tensor_retain` if a frame must outlive the callback.
+A negative interval selects the step at its absolute value. Each completed
+step emits one sampling event. Its `sd_sampling_progress_t` payload contains
+the pass number and any selected denoised and noisy frame tensors. Passes
+start at one on each run. Use `sd_tensor_retain` if a frame must outlive
+the callback.
 
 `sd_dgl_ctx_cancel` can be called from a callback or another thread. An
 idle context accepts the call without queuing a cancellation. The current

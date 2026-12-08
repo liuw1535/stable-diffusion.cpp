@@ -49,6 +49,34 @@ before execution at debug level (`--log-level debug`).
 
 Run a [DGL program](../../docs/dgl.md) with `sd-cli -M dgl --script program.dgl`.
 DGL mode accepts the same logging options and sends logs to stderr.
+
+DGL previews are off by default. Use `--preview on` (or `true`, `yes`, or
+`1`) to enable them, and `--preview off` (or `none`, `false`, `no`, or `0`)
+to disable them. Use `--preview-path`, `--preview-interval`, and
+`--preview-noisy` to configure the output.
+
+The script selects the preview method. Sampling uses projection by default,
+and `preview(decoder = ...)` uses the supplied decoder. Passing `proj`, `tae`,
+or `vae` to `--preview` enables previews and prints a warning that the script
+selects the method.
+
+See [Automatic DGL model downloads](#automatic-dgl-model-downloads) to fetch
+missing model files.
+
+Use `--dgl-arg NAME=VALUE` to override a variable declared in the script's
+`var` block for one invocation. Repeat the option for different variables.
+
+```sh
+sd-cli -M dgl --script workflow.dgl --dgl-arg seed=123 --dgl-arg 'prompt=a mountain lake' --dgl-arg 'size=[768,1024]'
+```
+
+Strings use the text passed by the shell, so `--dgl-arg prompt=` sets an empty
+string. Other values use DGL literal syntax and must match the default's type.
+For example, use `7.0` for a floating-point value and `'{width=768, height=1024}'`
+for a dictionary. Lists and dictionaries are replaced in full. Unknown and
+duplicate variable names are errors. `--check` validates the script with the
+same overrides used for execution.
+
 Weight loading displays a progress bar with transfer speed; sampling displays
 its step progress. Context progress callbacks remain active during loading.
 `--run-once on|off` controls model release after last use and defaults to `on`.
@@ -56,11 +84,13 @@ Image and video generation release each model after its last use as well,
 except for image batches (`-b` greater than 1), which keep models loaded across
 the batch.
 
-`--flash-attn on|off|auto` defaults to `auto`, selecting flash attention for each
-compute backend during context creation. See [Backend selection](../../docs/guides/backend.md#flash-attention---flash-attn-onoffauto)
-for probing behavior.
-Use module assignments such as `--flash-attn auto,te=off,vae=on` to override
-individual modules.
+`--attn-type auto|flash|sage|int8|off` defaults to `auto`, selecting flash
+attention for each compute backend during context creation. `sage` and `int8`
+(alias `i8`) use CUDA quantized attention in the diffusion model. See
+[Backend selection](../../docs/guides/backend.md#attention-type---attn-type) for
+probing behavior and the aliases `--flash-attn`, `--sage-attn`, `--fa`, and
+`--diffusion-fa`. Use module assignments such as `--attn-type auto,te=off,vae=flash`
+to override individual modules.
 
 `--conv-direct on|off|auto` also defaults to `auto`, enabling direct convolution
 on backends with implicit GEMM implementations. Use `--conv-direct auto,vae=off`
@@ -131,3 +161,40 @@ For completely black or white images or videos, NaNs, and the `--linear-scale` /
 Generation outputs embed the core [generation record](../../docs/guides/generation_metadata.md).
 Images retain the native JSON and an additional WebUI-compatible infotext.
 `--disable-image-metadata` omits both from files.
+
+## Automatic DGL model downloads
+
+Pass `--autodl on` to fetch missing files declared with a SHA-256 digest in
+[`# model-source:` comments](../../docs/dgl.md#model-sources) before execution.
+Existing regular files are reused, and `--check` stays offline. HTTPS downloads
+require [OpenSSL support](../../docs/build.md#openssl-support).
+
+Run the SD 1.5 example from the build directory. It downloads to
+`../models/checkpoints`, so authorize `../models` for downloads.
+
+```powershell
+.\bin\Release\sd-cli.exe -M dgl --script ..\docs\dgl\sd\sd1-5-txt2img.dgl `
+  --autodl on --allow-download-dir ..\models
+```
+
+```sh
+./bin/sd-cli -M dgl --script ../docs/dgl/sd/sd1-5-txt2img.dgl \
+  --autodl on --allow-download-dir ../models
+```
+
+Downloads can write under the working directory by default. Repeat
+`--allow-download-dir` to authorize additional directories, including the
+target of a linked model directory outside the working directory. Hugging Face
+download hosts are allowed by default. Repeat `--allow-download-host` to
+authorize exact hostnames for trusted mirrors and their redirects.
+
+For private or gated Hugging Face models, set `HF_TOKEN` in the CLI process
+environment to a [Hugging Face access token](https://huggingface.co/docs/hub/en/security-tokens)
+with read access to the repository. Use a `https://huggingface.co/` download URL.
+The token is sent to that HTTPS origin only.
+
+Set `--download-threads N` to control concurrency. Rerun the command to resume
+an interrupted download when the remote server supports byte ranges. Set
+`HTTPS_PROXY` to an HTTP proxy URL such as `http://localhost:8080`, and use
+`NO_PROXY` for direct connections. Both variables accept lowercase spellings.
+Use `SSL_CERT_FILE` to specify a custom CA bundle.

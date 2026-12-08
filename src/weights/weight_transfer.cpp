@@ -29,6 +29,7 @@ namespace sd::weights {
         } else {
             ggml_backend_tensor_copy_async(copy.source_backend, queue, const_cast<ggml_tensor*>(copy.source), copy.destination);
         }
+        record_weight_upload(copy.source, copy.destination);
     }
 
     ggml_backend_t WeightTransfer::queue_for(ggml_backend_t compute_backend) {
@@ -117,6 +118,7 @@ namespace sd::weights {
                 used += GGML_PAD(chunk, copy_alignment);
                 offset += chunk;
             }
+            record_weight_upload(copy.source, copy.destination);
         }
         // The last batch event protects both the slot and the destination tensors.
         pending.event = finish_batch();
@@ -126,12 +128,23 @@ namespace sd::weights {
     void WeightTransfer::submit(PendingTransfer& pending, const std::vector<Copy>& copies) {
         if (pending.submitted || pending.queue == nullptr)
             return;
-        pending.submitted = true;
-        if (sd_backend_is(pending.queue, "Vulkan") && submit_vulkan_staged(pending, copies))
+        if (sd_backend_is(pending.queue, "Vulkan") && submit_vulkan_staged(pending, copies)) {
+            pending.submitted = true;
             return;
+        }
+        submit_direct(pending, copies);
+    }
+
+    void WeightTransfer::submit_direct(PendingTransfer& pending, const std::vector<Copy>& copies) {
+        pending.submitted = true;
+        // CUDA selects the queue's device when it creates the event, including on a reader thread.
+        const auto event = ggml_backend_event_new(ggml_backend_get_device(pending.queue));
+        if (event != nullptr)
+            pending.event = TransferEvent(event, ggml_backend_event_free);
         for (const auto& copy : copies)
             submit_copy(pending.queue, copy);
-        pending.event = record_event(pending.queue);
+        if (pending.event)
+            ggml_backend_event_record(pending.event.get(), pending.queue);
     }
 
     void WeightTransfer::wait(PendingTransfer& pending) {

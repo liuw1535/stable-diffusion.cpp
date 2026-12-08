@@ -261,7 +261,7 @@ bool ModelManager::copy_params_storage_block(ParamsStorageBlock& block,
         bool fits = false;
         if (host) {
             const sd::weights::PriorityLimit limit{next_use, last_use};
-            fits = ensure_host_capacity(bytes, protected_list, true, 0, true, &limit);
+            fits = ensure_host_capacity(bytes, protected_list, true, 0, HostCapacityPolicy::Optional, &limit);
         } else {
             std::vector<ggml_tensor*> protected_params;
             protected_params.reserve(protected_list.size());
@@ -271,7 +271,7 @@ bool ModelManager::copy_params_storage_block(ParamsStorageBlock& block,
             DeviceMemoryRequest request{target, 0, bytes};
             request.quiet        = true;
             request.release_only = true;
-            fits                 = ensure_device_capacity(request, {}, {}, protected_params);
+            fits                 = reserve_device_capacity(request, {}, {}, protected_params) == sd::AllocStatus::Success;
         }
         if (!fits) {
             return false;
